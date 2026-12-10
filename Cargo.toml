@@ -1,0 +1,27 @@
+[package]
+name = "RV64Emu"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+era2m_softfloat = "0.2.1"
+vm-fdt = "0.3.0"
+vm-superio = "0.8.2"
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+libloading = "0.8.9"
+rfd = { version = "0.15.4", default-features = false }
+vt100 = "0.16.2"
+vte = "0.15"
+windows-sys = { version = "0.61", features = [
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_Vhd",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
+winit = { version = "0.30", default-features = false }
