@@ -22,6 +22,13 @@ impl Net {
         })
     }
 
+    pub(super) fn open_auto() -> io::Result<Self> {
+        Ok(Self {
+            backend: Slirp::open_auto()?,
+            next_poll: Instant::now(),
+        })
+    }
+
     pub(super) const FEATURES: u64 = (1 << 5) | (1 << 16); // MAC address and link status.
 
     pub(super) fn config(&self) -> [u8; 8] {

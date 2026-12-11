@@ -28,6 +28,27 @@ pub(crate) enum DisplayAdapter {
     RamFramebuffer,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum NetBackend {
+    Off,
+    /// Use `MOERAIN_SLIRP_DLL`, a DLL beside the executable, or the embedded
+    /// libslirp build (in that order).
+    Auto,
+    Dll(PathBuf),
+}
+
+impl Default for NetBackend {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl NetBackend {
+    pub(crate) fn is_on(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct VmConfig {
     pub(crate) payload: Option<PathBuf>,
@@ -41,7 +62,7 @@ pub(crate) struct VmConfig {
     pub(crate) ide_write: bool,
     pub(crate) virtio_disk: Option<PathBuf>,
     pub(crate) virtio_write: bool,
-    pub(crate) net: Option<PathBuf>,
+    pub(crate) net: NetBackend,
     pub(crate) display: DisplayAdapter,
     pub(crate) steps: Option<u64>,
     pub(crate) memory_mib: Option<usize>,
@@ -111,9 +132,14 @@ impl VmConfig {
                     .map_err(|error| file_error(path, error))?,
             );
         }
-        if let Some(path) = &self.net {
+        if let NetBackend::Auto = self.net {
+            devices.virtio[VIRTIO_NET_SLOT] = Some(
+                Virtio::open_net(None)
+                    .map_err(|error| io::Error::new(error.kind(), format!("user-mode NAT: {error}")))?,
+            );
+        } else if let NetBackend::Dll(path) = &self.net {
             devices.virtio[VIRTIO_NET_SLOT] =
-                Some(Virtio::open_net(path).map_err(|error| file_error(path, error))?);
+                Some(Virtio::open_net(Some(path)).map_err(|error| file_error(path, error))?);
         }
         if self.display == DisplayAdapter::Virtio {
             devices.virtio[VIRTIO_GPU_SLOT] = Some(Virtio::gpu());

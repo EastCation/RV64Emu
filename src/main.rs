@@ -31,7 +31,7 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread;
 
 use board::{BOARD_NAME, GuestExit};
-use launch::{DEFAULT_STEPS, DisplayAdapter, MAX_MEMORY_MIB, PAYLOAD_MEMORY_MIB, VmConfig};
+use launch::{DEFAULT_STEPS, DisplayAdapter, MAX_MEMORY_MIB, NetBackend, PAYLOAD_MEMORY_MIB, VmConfig};
 
 fn main() -> ExitCode {
     if let Err(error) = run() {
@@ -137,7 +137,29 @@ fn run() -> Result<(), Box<dyn Error>> {
                     continue;
                 }
                 Some("--net") => {
-                    set_path(&mut config.net, &mut args, "--net")?;
+                    // Both `--net` (built-in libslirp) and `--net path.dll`
+                    // (explicit override) are accepted.
+                    let explicit = args
+                        .peek()
+                        .and_then(|arg| arg.to_str())
+                        .is_some_and(|value| value.to_ascii_lowercase().ends_with(".dll"));
+                    config.net = if explicit {
+                        NetBackend::Dll(PathBuf::from(
+                            args.next().expect("peeked argument is present"),
+                        ))
+                    } else {
+                        NetBackend::Auto
+                    };
+                    continue;
+                }
+                Some("--net-dll") => {
+                    let mut path = None;
+                    set_path(&mut path, &mut args, "--net-dll")?;
+                    config.net = NetBackend::Dll(path.expect("set_path fills the option"));
+                    continue;
+                }
+                Some("--no-net") => {
+                    config.net = NetBackend::Off;
                     continue;
                 }
                 Some("--gpu" | "--ramfb") => {
@@ -310,7 +332,10 @@ fn print_help() {
          --ide-write  Persist guest writes to the attached IDE image.\n\
          --virtio-blk Attach a read-only virtio PCI disk (raw or dynamic VHD).\n\
          --virtio-write  Persist guest writes to the attached virtio disk.\n\
-         --net DLL    Attach virtio Ethernet with IPv4 NAT (Windows libslirp 4.9+ DLL).\n\
+         --net [DLL]  Attach virtio Ethernet with built-in user-mode NAT (no DLL needed;\n\
+                      an explicit libslirp DLL path overrides the bundled build).\n\
+         --net-dll DLL  Use a specific libslirp 4.9+ DLL for user-mode NAT.\n\
+         --no-net     Leave the virtio Ethernet device detached (default: attached).\n\
          --gpu        Attach a 2D virtio GPU for guest firmware and OS drivers.\n\
          --ramfb      Use the UEFI RAM framebuffer for guests that need a linear framebuffer.\n\
          --serial-stdin  Send standard input bytes to the guest UART.\n\

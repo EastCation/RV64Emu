@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::time::Instant;
 
@@ -19,6 +19,90 @@ const POLL_ERR: i32 = 8;
 const POLL_HUP: i32 = 16;
 const MAX_FRAMES: usize = 256;
 pub(super) const MAX_FRAME_SIZE: usize = 1518;
+
+/// Directory name under `%LOCALAPPDATA%\MoeRain RV64 Emu\slirp`; bump when the
+/// bundled libraries change so an already loaded DLL is never replaced.
+const BUNDLE_VERSION: &str = "libslirp-4.9-glib-2.88";
+const BUNDLED: [(&str, &[u8]); 5] = [
+    ("libslirp-0.dll", include_bytes!("../../assets/slirp/libslirp-0.dll")),
+    (
+        "libglib-2.0-0.dll",
+        include_bytes!("../../assets/slirp/libglib-2.0-0.dll"),
+    ),
+    (
+        "libintl-8.dll",
+        include_bytes!("../../assets/slirp/libintl-8.dll"),
+    ),
+    (
+        "libiconv-2.dll",
+        include_bytes!("../../assets/slirp/libiconv-2.dll"),
+    ),
+    (
+        "libpcre2-8-0.dll",
+        include_bytes!("../../assets/slirp/libpcre2-8-0.dll"),
+    ),
+];
+
+/// Find a libslirp DLL. An explicit `MOERAIN_SLIRP_DLL` or a DLL beside the
+/// executable wins; otherwise the copies embedded in this binary are unpacked
+/// to the per-user cache and used, so no external QEMU installation is needed.
+pub(super) fn backend_path() -> io::Result<PathBuf> {
+    if let Some(path) = std::env::var_os("MOERAIN_SLIRP_DLL") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "MOERAIN_SLIRP_DLL points at {}, which is not a file",
+                path.display()
+            ),
+        ));
+    }
+    if let Some(directory) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        for candidate in [
+            directory.join("libslirp-0.dll"),
+            directory.join("slirp").join("libslirp-0.dll"),
+        ] {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    extract_bundled()
+}
+
+fn extract_bundled() -> io::Result<PathBuf> {
+    let root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(std::env::temp_dir)
+        .join("MoeRain RV64 Emu")
+        .join("slirp")
+        .join(BUNDLE_VERSION);
+    std::fs::create_dir_all(&root)?;
+    for (name, bytes) in BUNDLED {
+        let path = root.join(name);
+        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == bytes.len() as u64) {
+            continue;
+        }
+        let temporary = root.join(format!(".{name}.{}.tmp", std::process::id()));
+        std::fs::write(&temporary, bytes)?;
+        if let Err(error) = std::fs::rename(&temporary, &path) {
+            // Another emulator instance may have the DLL loaded. Reuse it when
+            // it is the expected build; otherwise surface the install error.
+            let _ = std::fs::remove_file(&temporary);
+            if !std::fs::metadata(&path).is_ok_and(|meta| meta.len() == bytes.len() as u64) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(root.join("libslirp-0.dll"))
+}
 
 // libslirp 4.9's SlirpConfig and SlirpCb. Version 6 uses full-width Winsock handles.
 #[repr(C)]
@@ -112,6 +196,13 @@ pub(super) struct Slirp {
 }
 
 impl Slirp {
+    pub(super) fn open_auto() -> io::Result<Self> {
+        let path = backend_path()?;
+        // The extraction cache path is stable; keep errors tied to the DLL.
+        Self::open(&path)
+            .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+    }
+
     pub(super) fn open(path: &Path) -> io::Result<Self> {
         let path = path.canonicalize()?;
         // The caller selects an installed DLL; keep it loaded until slirp_cleanup runs.
@@ -261,4 +352,39 @@ unsafe extern "C" fn socket_events(index: i32, opaque: *mut c_void) -> i32 {
         events |= POLL_HUP;
     }
     events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_backend_answers_arp() {
+        let path = backend_path().expect("locate the bundled libslirp");
+        assert!(path.is_file(), "{} is missing", path.display());
+        let mut slirp = Slirp::open(&path).expect("open libslirp");
+
+        // Ethernet broadcast + ARP request: who has 10.0.2.2, tell 10.0.2.15.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&[0xff; 6]);
+        frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        frame.extend_from_slice(&[0x08, 0x06]);
+        frame.extend_from_slice(&[0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01]);
+        frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        frame.extend_from_slice(&[10, 0, 2, 15]);
+        frame.extend_from_slice(&[0; 6]);
+        frame.extend_from_slice(&[10, 0, 2, 2]);
+        slirp.transmit(&frame);
+
+        for _ in 0..100 {
+            slirp.poll();
+            if let Some(reply) = slirp.frames().pop_front() {
+                assert_eq!(&reply[12..14], &[0x08, 0x06], "expected an ARP reply");
+                assert_eq!(&reply[28..32], &[10, 0, 2, 2], "sender is the gateway");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("libslirp did not answer the ARP request");
+    }
 }

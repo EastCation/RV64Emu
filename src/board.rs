@@ -97,6 +97,13 @@ pub(crate) struct Machine<W: Write> {
     /// ever runs on hart 0, so the vector holds a single CPU.
     cpus: Vec<Cpu>,
     bus: Bus<W>,
+    /// Stall watchdog state, kept across `advance` calls: the GUI enters
+    /// `advance` once per frame, so per-call state would never accumulate
+    /// enough silence to report anything.
+    stall_writes: u64,
+    stall_since: Instant,
+    stall_dumps: u32,
+    stall_next: Instant,
 }
 
 impl<W: Write + Send> Machine<W> {
@@ -217,7 +224,12 @@ impl<W: Write + Send> Machine<W> {
                 idle_harts: AtomicUsize::new(0),
                 live_harts: AtomicUsize::new(hart_count),
                 wake,
+                traces: (0..hart_count).map(|_| HartTrace::new()).collect(),
             },
+            stall_writes: 0,
+            stall_since: Instant::now(),
+            stall_dumps: 0,
+            stall_next: Instant::now(),
         })
     }
 
@@ -307,16 +319,41 @@ impl<W: Write + Send> Machine<W> {
         // login prompt.
         const IDLE_LIMIT: u32 = 64;
         const GUI_IDLE_LIMIT: u32 = 8;
+        // 256 quanta of 4096 instructions each: ~1M instructions, roughly 75
+        // network polls per second at full interpreter speed.
+        const NET_QUANTA: u32 = 256;
         let idle_limit = if continuous {
             IDLE_LIMIT
         } else {
             GUI_IDLE_LIMIT
         };
+        // Optional hang watchdog: when the guest console has been silent for
+        // this long, describe every hart. A frozen systemd and a hart spinning
+        // in guest code look identical from the outside otherwise. State lives
+        // on `Machine` because `advance` returns once per frame in the GUI.
+        if let Some(limit) = crate::diag::stall_seconds().map(Duration::from_secs) {
+            let now = Instant::now();
+            let writes = self.bus.console_writes();
+            if writes != self.stall_writes {
+                self.stall_writes = writes;
+                self.stall_since = now;
+                self.stall_dumps = 0;
+            } else if now >= self.stall_next && self.stall_dumps < 8 {
+                let silent = now.duration_since(self.stall_since);
+                if silent >= limit {
+                    self.stall_dumps += 1;
+                    self.stall_next = now + limit;
+                    self.bus.dump_stall(silent);
+                }
+            }
+        }
+        let trace_on = crate::diag::stall_seconds().is_some();
 
         // Bring wall-clock devices up to date before the harts start.
         self.poll_devices(&serial_input);
 
         let cpus = std::mem::take(&mut self.cpus);
+        let idle_ticks = self.bus.idle_ticks();
         let bus = &self.bus;
         let mut returned: Vec<(usize, Cpu)> = Vec::with_capacity(cpus.len());
         let mut total = 0u64;
@@ -333,8 +370,12 @@ impl<W: Write + Send> Machine<W> {
                         let mut executed = 0u64;
                         let mut idle_rounds = 0u32;
                         let mut since_sample = 0u32;
+                        let mut since_net = 0u32;
                         let mut trace_bucket = i64::MIN;
                         while !bus.should_stop() {
+                            if trace_on {
+                                bus.publish_trace(hart, &cpu.0, executed);
+                            }
                             if out_of_time() {
                                 break;
                             }
@@ -378,7 +419,9 @@ impl<W: Write + Send> Machine<W> {
                                             std::thread::sleep(Duration::from_micros(
                                                 (200 / bus.time_scale()).max(10),
                                             ));
-                                            bus.skip_idle(TIMEBASE_HZ as u64 / 1000);
+                                            if idle_ticks != 0 {
+                                                bus.skip_idle(idle_ticks);
+                                            }
                                         } else {
                                             std::thread::sleep(Duration::from_micros(200));
                                         }
@@ -458,6 +501,17 @@ impl<W: Write + Send> Machine<W> {
                             }
                             if hart == 0 {
                                 feed_serial(bus, serial_input);
+                                // Poll the virtio-net backend every ~1M
+                                // instructions. Polling only at batch
+                                // boundaries would leave the slirp sockets
+                                // unserviced for a whole 16M-instruction slice,
+                                // which caps TCP throughput at a few tens of
+                                // KB/s during installs.
+                                since_net += 1;
+                                if since_net >= NET_QUANTA {
+                                    since_net = 0;
+                                    bus.poll_net();
+                                }
                             }
                             if bus.has_pending_exit() {
                                 bus.request_stop();
@@ -643,6 +697,30 @@ fn feed_serial<W: Write + Send>(bus: &Bus<W>, input: &Mutex<Option<Vec<u8>>>) {
     }
 }
 
+/// Per-hart snapshot published at every quantum so `dump_stall` can describe a
+/// guest without stopping the hart threads.
+struct HartTrace {
+    pc: AtomicU64,
+    steps: AtomicU64,
+    privilege: AtomicU64,
+    satp: AtomicU64,
+    mie: AtomicU64,
+    idle: AtomicU64,
+}
+
+impl HartTrace {
+    fn new() -> Self {
+        Self {
+            pc: AtomicU64::new(0),
+            steps: AtomicU64::new(0),
+            privilege: AtomicU64::new(0),
+            satp: AtomicU64::new(0),
+            mie: AtomicU64::new(0),
+            idle: AtomicU64::new(0),
+        }
+    }
+}
+
 pub(crate) struct Bus<W: Write> {
     pub(crate) ram: Ram,
     flash: Mutex<Option<Flash>>,
@@ -665,6 +743,8 @@ pub(crate) struct Bus<W: Write> {
     /// Per-hart wake bits. A parked hart polls this (a single atomic load, no
     /// device lock) so an IPI such as an SBI HSM start is observed promptly.
     wake: Arc<AtomicU64>,
+    /// Per-hart state snapshots, only written when the stall diagnostics are on.
+    traces: Vec<HartTrace>,
 }
 
 // SAFETY: `ram` is a fixed shared allocation with atomic page generations,
@@ -953,6 +1033,20 @@ impl<W: Write + Send> Bus<W> {
             .read_device(&self.ram, address, width)
     }
 
+    /// Service the virtio-net backend from inside a running batch. Polling
+    /// only at batch boundaries would leave the slirp sockets unserviced for a
+    /// whole 16M-instruction slice, which caps TCP throughput at a few tens of
+    /// KB/s during installs.
+    pub(crate) fn poll_net(&self) {
+        {
+            let mut core = self.core.lock().unwrap();
+            if let Some(net) = core.devices.virtio[VIRTIO_NET_SLOT].as_mut() {
+                net.poll(&self.ram);
+            }
+        }
+        self.core.lock().unwrap().update_pci_irqs();
+    }
+
     #[inline]
     pub(crate) fn write(&self, address: u64, width: Width, value: u64) -> Option<()> {
         if self.ram.write(address, width, value).is_some() {
@@ -1070,6 +1164,16 @@ impl<W: Write + Send> Bus<W> {
         self.core.lock().unwrap().timer.skip_idle(ticks);
     }
 
+    fn idle_ticks(&self) -> u64 {
+        // The parked loop sleeps for one poll period and then jumps the guest
+        // clock by N-1 more periods, so an idle guest sees time pass N times
+        // faster than wall time. `idle_skip` is that N; 1 means real time.
+        const POLL_MICROS: u64 = 200;
+        let poll = TIMEBASE_HZ as u64 * POLL_MICROS / 1_000_000;
+        let idle_skip = self.core.lock().unwrap().timer.idle_skip();
+        poll.saturating_mul(idle_skip.saturating_sub(1))
+    }
+
     fn has_pending_exit(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -1082,6 +1186,79 @@ impl<W: Write + Send> Bus<W> {
 
     pub(crate) fn guest_seconds(&self) -> f64 {
         self.core.lock().unwrap().timer.now() as f64 / TIMEBASE_HZ as f64
+    }
+
+    fn publish_trace(&self, hart: usize, cpu: &Cpu, executed: u64) {
+        let Some(trace) = self.traces.get(hart) else {
+            return;
+        };
+        let (pc, privilege, satp, mie, idle) = cpu.snapshot();
+        trace.pc.store(pc, Ordering::Relaxed);
+        trace.steps.store(executed, Ordering::Relaxed);
+        trace.privilege.store(privilege, Ordering::Relaxed);
+        trace.satp.store(satp, Ordering::Relaxed);
+        trace.mie.store(mie, Ordering::Relaxed);
+        trace.idle.store(u64::from(idle), Ordering::Relaxed);
+    }
+
+    fn console_writes(&self) -> u64 {
+        self.core.lock().unwrap().uart_writes
+    }
+
+    /// Describe the guest after `silent` of console inactivity: hart states and
+    /// timer registers, so a guest that is merely idle can be told from one that
+    /// is spinning or waiting on an interrupt that never arrives.
+    fn dump_stall(&self, silent: Duration) {
+        let core = self.core.lock().unwrap();
+        let time = core.timer.now();
+        let compares: Vec<String> = core
+            .timer
+            .compare
+            .iter()
+            .map(|compare| format!("{:.3}", *compare as f64 / TIMEBASE_HZ as f64))
+            .collect();
+        let mut lines: Vec<String> = Vec::with_capacity(1 + self.traces.len());
+        lines.push(format!(
+            "[stall] console silent {:.1}s: t={:.3}s mtimecmp=[{}] parked={}/{} writes={}",
+            silent.as_secs_f64(),
+            time as f64 / TIMEBASE_HZ as f64,
+            compares.join(","),
+            self.idle_harts.load(Ordering::SeqCst),
+            self.live_harts.load(Ordering::SeqCst),
+            core.uart_writes,
+        ));
+        for (hart, trace) in self.traces.iter().enumerate() {
+            let privilege = match trace.privilege.load(Ordering::Relaxed) {
+                0 => 'u',
+                1 => 's',
+                _ => 'm',
+            };
+            lines.push(format!(
+                "[stall]  h{hart} pc={:#x} priv={privilege} satp={:#x} mie={:#x} idle={} ran={}",
+                trace.pc.load(Ordering::Relaxed),
+                trace.satp.load(Ordering::Relaxed),
+                trace.mie.load(Ordering::Relaxed),
+                trace.idle.load(Ordering::Relaxed),
+                trace.steps.load(Ordering::Relaxed),
+            ));
+        }
+        drop(core);
+        // stderr disappears when the GUI detaches from its console, so also
+        // append to the file named by `MOERAIN_STALL_LOG` when it is set.
+        let mut log = crate::diag::stall_log().and_then(|path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .ok()
+        });
+        for line in lines {
+            eprintln!("{line}");
+            if let Some(file) = log.as_mut() {
+                use std::io::Write as _;
+                let _ = writeln!(file, "{line}");
+            }
+        }
     }
 
     fn print_trace(&self, cpu: &Cpu, executed: u64) {
@@ -1160,6 +1337,18 @@ struct Clint {
     /// timers and sleeps, so a slow interpreter can still boot a guest with
     /// long calibration/probe delays in well under a minute.
     time_scale: u64,
+    /// Wall-clock nanoseconds per guest tick. `MOERAIN_TIME_DIV` stretches
+    /// guest monotonic time so single-threaded startup code (systemd
+    /// generators, `udev` timeouts) gets proportionally more host time,
+    /// which a slow interpreter needs; sleeps are unaffected because idle
+    /// fast-forward still jumps the clock.
+    time_div: u64,
+    /// How many times faster than wall time the guest clock runs while every
+    /// hart is parked (1 = real time). `MOERAIN_IDLE_SKIP` lowers it for
+    /// timeouts that must see real time: the Rocky installer aborts if a
+    /// systemd generator overruns its fixed budget and a jumping clock fires
+    /// that budget early.
+    idle_skip: u64,
     /// Shared with `Bus`: per-hart wake bits set when a software interrupt is
     /// raised, so a parked hart wakes without taking the device lock.
     wake: Arc<AtomicU64>,
@@ -1183,6 +1372,24 @@ impl Clint {
         } else {
             1
         };
+        let time_div = if realtime {
+            std::env::var("MOERAIN_TIME_DIV")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|div| *div != 0)
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        let idle_skip = if realtime {
+            std::env::var("MOERAIN_IDLE_SKIP")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|skip| *skip != 0)
+                .unwrap_or(5)
+        } else {
+            5
+        };
         Self {
             time: 0,
             compare: vec![u64::MAX; harts],
@@ -1192,6 +1399,8 @@ impl Clint {
             // runs at the advertised frequency, independent of the interpreter's speed.
             instruction_tick: u64::from(!realtime),
             time_scale,
+            time_div,
+            idle_skip,
             wake,
             last_ipi: None,
         }
@@ -1210,13 +1419,18 @@ impl Clint {
     fn now(&self) -> u64 {
         const NANOS_PER_TICK: u128 = 1_000_000_000 / TIMEBASE_HZ as u128;
         self.epoch.map_or(self.time, |(start, initial)| {
-            let ticks = (start.elapsed().as_nanos() / NANOS_PER_TICK) as u64;
+            let ticks = (start.elapsed().as_nanos() / NANOS_PER_TICK / u128::from(self.time_div))
+                as u64;
             initial.wrapping_add(ticks.wrapping_mul(self.time_scale))
         })
     }
 
     fn time_scale(&self) -> u64 {
         self.time_scale
+    }
+
+    fn idle_skip(&self) -> u64 {
+        self.idle_skip
     }
 
     /// Fast-forward guest time while every hart is parked. Sleeps and timed
@@ -1327,6 +1541,34 @@ impl Clint {
     }
 }
 
+/// Bootloader entropy seed for `/chosen/rng-seed`.
+///
+/// The value only has to be unpredictable enough that the kernel has not seen
+/// it before: any fresh seed makes `add_bootloader_randomness` credit the
+/// pool and initialise the CRNG before userspace starts. It is mixed from the
+/// wall clock, process id, a stack address and a counter, then stretched with
+/// SplitMix64.
+fn boot_seed() -> [u8; 64] {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut state = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15)
+        ^ u64::from(std::process::id()).rotate_left(17);
+    state ^= (&state as *const u64 as u64).rotate_left(33);
+    let mut seed = [0u8; 64];
+    for chunk in seed.chunks_mut(8) {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^= value >> 31;
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    seed
+}
+
 fn device_tree(
     memory_size: usize,
     has_flash: bool,
@@ -1360,6 +1602,16 @@ fn device_tree(
 
     let chosen = tree.begin_node("chosen")?;
     tree.property_string("stdout-path", SERIAL_PATH)?;
+    // Hand the kernel a bootloader entropy seed, like QEMU's `rng-seed`. A
+    // deterministic emulator otherwise boots with almost no entropy, and the
+    // first blocking `getrandom()` caller never returns — Rocky's flatpak
+    // environment generator hangs there and takes systemd startup with it.
+    let seed = boot_seed();
+    tree.property("rng-seed", &seed)?;
+    tree.property_u64(
+        "kaslr-seed",
+        u64::from_le_bytes(seed[..8].try_into().unwrap()),
+    )?;
     tree.end_node(chosen)?;
     let memory = tree.begin_node("memory@80000000")?;
     tree.property_string("device_type", "memory")?;

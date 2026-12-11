@@ -21,7 +21,7 @@ use winit::platform::windows::EventLoopBuilderExtWindows;
 use crate::board::{Activity, BOARD_NAME, GuestExit};
 use crate::display::Frame;
 use crate::launch::{
-    DisplayAdapter, MAX_MEMORY_MIB, PAYLOAD_MEMORY_MIB, UEFI_MEMORY_MIB, VmConfig,
+    DisplayAdapter, MAX_MEMORY_MIB, NetBackend, PAYLOAD_MEMORY_MIB, UEFI_MEMORY_MIB, VmConfig,
 };
 use crate::model::MODELS;
 
@@ -74,12 +74,24 @@ pub(crate) fn run(mut config: VmConfig, demo: bool) -> Result<(), Box<dyn Error>
         })),
         ..Default::default()
     };
+    // Nothing in the emulator asks to stay above other windows, but helper
+    // scripts that drive the GUI leave a `WS_EX_TOPMOST` flag behind. Watch
+    // from a background thread so a pinned window is released even while the
+    // UI is idle and not repainting.
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            detach_topmost();
+        }
+    });
     eframe::run_native(
         BOARD_NAME,
         options,
         Box::new(move |creation| {
             Serial::configure_font(&creation.egui_ctx);
             Ok(Box::new(App {
+                autostart: std::env::var_os("MOERAIN_GUI_AUTOSTART").is_some(),
+                keep_open: std::env::var_os("MOERAIN_GUI_KEEPOPEN").is_some(),
                 config,
                 firmware_vars: None,
                 uefi,
@@ -109,7 +121,63 @@ pub(crate) fn run(mut config: VmConfig, demo: bool) -> Result<(), Box<dyn Error>
             }))
         }),
     )?;
+    eprintln!("[gui] event loop returned; exiting");
     Ok(())
+}
+
+/// Clears `WS_EX_TOPMOST` on the emulator's own top-level windows.
+///
+/// Nothing in the emulator ever asks to stay above other windows, but helper
+/// scripts that drive the GUI (`SetWindowPos(hwnd, HWND_TOPMOST, ...)`) leave
+/// the flag behind. Checking periodically keeps the window a normal one that
+/// other applications can cover.
+#[cfg(windows)]
+fn detach_topmost() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+    };
+    use windows_sys::core::BOOL;
+
+    /// `HWND_NOTOPMOST`: drop the flag, keep the current position in the band.
+    const HWND_NOTOPMOST: isize = -2;
+
+    static PID: AtomicU32 = AtomicU32::new(0);
+    PID.store(std::process::id(), Ordering::Relaxed);
+
+    unsafe extern "system" fn visit(hwnd: HWND, _: LPARAM) -> BOOL {
+        let mut owner = 0u32;
+        // SAFETY: `owner` is a valid out-parameter for this call.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+        // SAFETY: `hwnd` comes from the enumeration and is still valid here.
+        if owner != PID.load(Ordering::Relaxed) || unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        // SAFETY: as above; `GWL_EXSTYLE` reads a 32-bit style word.
+        let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if style & WS_EX_TOPMOST != 0 {
+            // SAFETY: `HWND_NOTOPMOST` with only size/position/activation
+            // suppressed is the documented way to leave the topmost band.
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST as HWND,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+        1
+    }
+
+    // SAFETY: the callback only touches the enumerated window handles.
+    unsafe { EnumWindows(Some(visit), 0) };
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -117,6 +185,17 @@ enum Tab {
     Display,
     Serial,
     Settings,
+}
+
+impl Tab {
+    fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "display" => Some(Self::Display),
+            "serial" => Some(Self::Serial),
+            "settings" => Some(Self::Settings),
+            _ => None,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -149,6 +228,14 @@ enum DiskBus {
 }
 
 struct App {
+    /// Whether to press "Power on" automatically on the first frame. The
+    /// harness sets `MOERAIN_GUI_AUTOSTART=1` so an install can run without
+    /// synthesising mouse clicks into the window.
+    autostart: bool,
+    /// Ignore window close requests while a guest is running. Long scripted
+    /// installs use this so an accidental click on the title-bar X cannot throw
+    /// away an hour of guest work; the Power off button still stops the guest.
+    keep_open: bool,
     config: VmConfig,
     firmware_vars: Option<Arc<[u8]>>,
     uefi: bool,
@@ -249,11 +336,18 @@ impl App {
                 if display == DisplayAdapter::RamFramebuffer
                     || (self.uefi
                         && display == DisplayAdapter::Virtio
-                        && self.config.sata_cd.is_some())
+                        && self.config.sata_cd.is_some()
+                        && std::env::var_os("MOERAIN_SERIAL_IN").is_none())
                 {
                     self.tab = Tab::Display;
                 } else if self.tab == Tab::Settings || display == DisplayAdapter::None {
                     self.tab = Tab::Serial;
+                }
+                if let Some(tab) = std::env::var("MOERAIN_GUI_TAB")
+                    .ok()
+                    .and_then(|name| Tab::from_name(&name))
+                {
+                    self.tab = tab;
                 }
             }
             Err(error) => self.error(error.to_string()),
@@ -396,7 +490,7 @@ impl App {
             || self.config.ide_disk.is_some()
             || self.config.virtio_disk.is_some();
         let media_attached = self.config.sata_cd.is_some();
-        let net_attached = self.config.net.is_some();
+        let net_attached = self.config.net.is_on();
         let display_attached = self.config.display != DisplayAdapter::None;
 
         let disk_lit = disk_attached
@@ -775,13 +869,25 @@ impl App {
                 }
                 ui.separator();
                 ui.heading("Network and display");
-                file_row(
-                    ui,
-                    parent,
-                    "NAT (libslirp DLL)",
-                    &mut self.config.net,
-                    ("Windows DLLs", &["dll"]),
-                );
+                let mut nat = self.config.net.is_on();
+                if ui
+                    .checkbox(&mut nat, "User-mode NAT (built-in libslirp)")
+                    .on_hover_text(
+                        "No external backend is needed. Set MOERAIN_SLIRP_DLL or place \
+                         libslirp-0.dll beside the executable to override the bundled build.",
+                    )
+                    .changed()
+                {
+                    self.config.net = if nat {
+                        NetBackend::Auto
+                    } else {
+                        NetBackend::Off
+                    };
+                }
+                ui.weak("DHCP 10.0.2.15/24 · gateway 10.0.2.2 · DNS 10.0.2.3");
+                if let NetBackend::Dll(path) = &self.config.net {
+                    ui.weak(format!("using {}", path.display()));
+                }
                 ui.horizontal(|ui| {
                     ui.label("Display");
                     ui.radio_value(
@@ -929,11 +1035,20 @@ fn status_light(ui: &mut Ui, texture: &TextureHandle, attached: bool, lit: bool,
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, parent: &mut eframe::Frame) {
+        if std::mem::take(&mut self.autostart) && self.power == Power::Off {
+            self.start();
+        }
         if ctx.input(|input| input.viewport().close_requested())
             && (self.session.is_some() || self.confirm_close)
         {
+            eprintln!("[gui] close requested; session={}", self.session.is_some());
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            if self.power != Power::Stopping(AfterStop::Close) {
+            if self.keep_open && self.session.is_some() {
+                self.notice = Some((
+                    "Close ignored: scripted run in progress. Use Power off to stop.".into(),
+                    false,
+                ));
+            } else if self.power != Power::Stopping(AfterStop::Close) {
                 self.confirm_close = true;
                 self.release_input();
             }
@@ -991,6 +1106,7 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        eprintln!("[gui] app is being dropped (window closing)");
         if let Some(session) = self.session.take() {
             session.stop();
             let _ = session.join();

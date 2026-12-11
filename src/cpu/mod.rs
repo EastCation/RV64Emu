@@ -89,6 +89,18 @@ impl Cpu {
         self.idle
     }
 
+    /// Compact hart state for the stall diagnostics: program counter,
+    /// privilege, `satp`, `mie` and whether the hart sits in WFI.
+    pub(crate) fn snapshot(&self) -> (u64, u64, u64, u64, bool) {
+        (
+            self.pc,
+            self.privilege as u64,
+            self.csrs[control::SATP],
+            self.csrs[control::MIE],
+            self.idle,
+        )
+    }
+
     pub(crate) fn step(&mut self, bus: &Bus<impl Write + Send>) -> Result<(), UnhandledTrap> {
         self.advance_cycle();
         let irq = bus.interrupts(self.hart);

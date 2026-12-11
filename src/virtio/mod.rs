@@ -140,18 +140,16 @@ impl Virtio {
     }
 
     #[cfg(windows)]
-    pub(crate) fn open_net(path: &Path) -> io::Result<Self> {
-        Ok(Self::new(
-            Device::Net(Net::open(path)?),
-            1,
-            0x0200_0001,
-            2,
-            8,
-        ))
+    pub(crate) fn open_net(path: Option<&Path>) -> io::Result<Self> {
+        let net = match path {
+            Some(path) => Net::open(path)?,
+            None => Net::open_auto()?,
+        };
+        Ok(Self::new(Device::Net(net), 1, 0x0200_0001, 2, 8))
     }
 
     #[cfg(not(windows))]
-    pub(crate) fn open_net(_: &Path) -> io::Result<Self> {
+    pub(crate) fn open_net(_: Option<&Path>) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "the libslirp network backend requires Windows",

@@ -74,7 +74,7 @@ impl Session {
                     .map_err(|error| error.to_string())?;
                 worker_output.lock().unwrap().started = true;
                 let result = run(&mut machine, budget, &command_rx, &uart_rx, &worker_output);
-                publish(&mut machine, &worker_output);
+                publish(&mut machine, &worker_output, &mut DebugIo::default());
                 let flushed = machine.flush_disks();
                 result
                     .and_then(|exit| {
@@ -159,6 +159,7 @@ fn run(
     let mut paused = false;
     let mut serial = VecDeque::new();
     let mut last_frame = Instant::now();
+    let mut debug = DebugIo::from_env();
     loop {
         let command = if paused {
             commands.recv().map_err(|_| TryRecvError::Disconnected)
@@ -172,7 +173,7 @@ fn run(
                     machine.pause_clock(value);
                 }
                 paused = value;
-                publish(machine, output);
+                publish(machine, output, &mut debug);
                 continue;
             }
             Ok(Command::EjectCd) => {
@@ -191,6 +192,7 @@ fn run(
         {
             serial.extend(bytes);
         }
+        debug.feed(&mut serial);
         let steps = budget.unwrap_or(STEP_BATCH).min(STEP_BATCH);
         // Run the same continuous execution model as the headless loop, but
         // bound each slice by wall time so pause/stop, input and display
@@ -210,13 +212,64 @@ fn run(
             }
         }
         if last_frame.elapsed() >= FRAME_INTERVAL {
-            publish(machine, output);
+            publish(machine, output, &mut debug);
             last_frame = Instant::now();
         }
     }
 }
 
-fn publish(machine: &mut Machine<Vec<u8>>, shared: &Mutex<Output>) {
+/// Scripted console access for attended GUI runs.
+///
+/// `MOERAIN_SERIAL_IN` points at a file whose newly appended bytes are typed
+/// into the guest UART, exactly like `--serial-stdin` does for the headless
+/// binary, so an installer can be driven without touching the mouse.
+/// `MOERAIN_SERIAL_LOG` receives everything the guest writes to the UART.
+struct DebugIo {
+    input: Option<(std::path::PathBuf, u64)>,
+    log: Option<std::fs::File>,
+}
+
+impl Default for DebugIo {
+    fn default() -> Self {
+        Self { input: None, log: None }
+    }
+}
+
+impl DebugIo {
+    fn from_env() -> Self {
+        use std::path::PathBuf;
+        let input = std::env::var_os("MOERAIN_SERIAL_IN").map(|path| (PathBuf::from(path), 0));
+        let log = std::env::var_os("MOERAIN_SERIAL_LOG")
+            .and_then(|path| std::fs::File::create(path).ok());
+        Self { input, log }
+    }
+
+    fn feed(&mut self, serial: &mut VecDeque<u8>) {
+        let Some((path, offset)) = &mut self.input else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&*path) else {
+            return;
+        };
+        if bytes.len() < *offset as usize {
+            *offset = 0;
+        }
+        if bytes.len() > *offset as usize {
+            serial.extend(&bytes[*offset as usize..]);
+            *offset = bytes.len() as u64;
+        }
+    }
+
+    fn tee(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        if let Some(log) = &mut self.log {
+            let _ = log.write_all(bytes);
+            let _ = log.flush();
+        }
+    }
+}
+
+fn publish(machine: &mut Machine<Vec<u8>>, shared: &Mutex<Output>, debug: &mut DebugIo) {
     let frame = machine.take_frame();
     let cd_ejected = machine.cd_ejected();
     let activity = machine.activity();
@@ -235,6 +288,7 @@ fn publish(machine: &mut Machine<Vec<u8>>, shared: &Mutex<Output>) {
     if frame.is_some() {
         output.frame = frame;
     }
+    debug.tee(serial);
     output.serial.append(serial);
     let excess = output.serial.len().saturating_sub(SERIAL_BACKLOG);
     if excess > 0 {
