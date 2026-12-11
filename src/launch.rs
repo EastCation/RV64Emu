@@ -20,7 +20,7 @@ pub(crate) const PAYLOAD_MEMORY_MIB: usize = 128;
 pub(crate) const UEFI_MEMORY_MIB: usize = 512;
 pub(crate) const MAX_MEMORY_MIB: usize = 4096;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DisplayAdapter {
     #[default]
     None,
@@ -28,7 +28,7 @@ pub(crate) enum DisplayAdapter {
     RamFramebuffer,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NetBackend {
     Off,
     /// Use `MOERAIN_SLIRP_DLL`, a DLL beside the executable, or the embedded
@@ -49,7 +49,7 @@ impl NetBackend {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct VmConfig {
     pub(crate) payload: Option<PathBuf>,
     pub(crate) opensbi: Option<PathBuf>,

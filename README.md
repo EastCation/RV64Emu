@@ -61,6 +61,14 @@ The GUI picks OpenSBI/EDK II from the configured QEMU firmware folder (or the
 built-in search path), attaches a virtio-gpu by default and starts at the
 settings page; press the power button.
 
+Machine settings are remembered: every change on the settings page (CPU model,
+memory, disks, CD-ROM, write permissions, network, display adapter and the next
+VHD size) is written to `%APPDATA%\MoeRain RV64 Emu\settings.ini` and restored
+on the next argument-free launch, together with the firmware paths and the
+selected disk image. A run that is started with explicit arguments does not
+overwrite that file, and `--no-restore` starts from defaults without touching
+it. `MOERAIN_SETTINGS=path` overrides the file location (used by the tests).
+
 Headless serial boot:
 
 ```
@@ -73,7 +81,7 @@ RV64Emu.exe ^
 ```
 
 See `RV64Emu.exe --help` for SATA/IDE/CD-ROM, `--net [DLL]`, `--no-net`, `--gpu`,
-`--ramfb`, `--cpu`, `--threads` and `--steps`.
+`--ramfb`, `--cpu`, `--threads`, `--steps` and `--no-restore`.
 
 ### User-mode networking
 

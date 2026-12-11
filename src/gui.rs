@@ -2,9 +2,11 @@ mod input;
 mod media;
 mod serial;
 mod session;
+mod settings;
 
 use std::cell::RefCell;
 use std::error::Error;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -38,7 +40,7 @@ pub(crate) fn run_default() -> Result<(), Box<dyn Error>> {
     if own_console {
         unsafe { FreeConsole() };
     }
-    let result = run(VmConfig::default(), false);
+    let result = run(VmConfig::default(), false, true);
     if own_console && let Err(error) = &result {
         MessageDialog::new()
             .set_title(BOARD_NAME)
@@ -49,16 +51,36 @@ pub(crate) fn run_default() -> Result<(), Box<dyn Error>> {
     result
 }
 
-pub(crate) fn run(mut config: VmConfig, demo: bool) -> Result<(), Box<dyn Error>> {
-    let uefi = !demo && config.payload.is_none();
+pub(crate) fn run(mut config: VmConfig, demo: bool, restore: bool) -> Result<(), Box<dyn Error>> {
+    let mut uefi = !demo && config.payload.is_none();
+    let mut vhd_gib = 16;
+    let mut restored = false;
+    let mut saved_settings = None;
+    if restore && !demo
+        && let Some(saved) = settings::load()
+    {
+        config = saved.config;
+        uefi = saved.uefi;
+        vhd_gib = saved.vhd_gib;
+        saved_settings = Some(settings::encode(&config, uefi, vhd_gib));
+        restored = true;
+    }
     if uefi && let Some([opensbi, code, vars]) = find_firmware() {
         config.opensbi.get_or_insert(opensbi);
         config.uefi.get_or_insert(code);
         config.uefi_vars.get_or_insert(vars);
     }
-    if config.display == DisplayAdapter::None {
+    // A restored "Serial only" selection must survive; only a fresh launch
+    // defaults to the virtio GPU.
+    if !restored && config.display == DisplayAdapter::None {
         config.display = DisplayAdapter::Virtio;
     }
+    let settings_path = if restore && !demo {
+        settings::path()
+    } else {
+        None
+    };
+    let persist = settings_path.is_some();
     let keyboard = Rc::new(RefCell::new(Keyboard::default()));
     let message_keyboard = Rc::clone(&keyboard);
     let options = eframe::NativeOptions {
@@ -92,6 +114,10 @@ pub(crate) fn run(mut config: VmConfig, demo: bool) -> Result<(), Box<dyn Error>
             Ok(Box::new(App {
                 autostart: std::env::var_os("MOERAIN_GUI_AUTOSTART").is_some(),
                 keep_open: std::env::var_os("MOERAIN_GUI_KEEPOPEN").is_some(),
+                persist,
+                settings_path,
+                saved_settings,
+                settings_error: false,
                 config,
                 firmware_vars: None,
                 uefi,
@@ -112,7 +138,7 @@ pub(crate) fn run(mut config: VmConfig, demo: bool) -> Result<(), Box<dyn Error>
                 notice: None,
                 creating: None,
                 confirm_close: false,
-                vhd_gib: 16,
+                vhd_gib,
                 status_icons: None,
                 activity: Activity::default(),
                 disk_until: None,
@@ -236,6 +262,12 @@ struct App {
     /// installs use this so an accidental click on the title-bar X cannot throw
     /// away an hour of guest work; the Power off button still stops the guest.
     keep_open: bool,
+    /// Save machine settings after every change and restore them on the next
+    /// normal (argument-free) launch.
+    persist: bool,
+    settings_path: Option<PathBuf>,
+    saved_settings: Option<String>,
+    settings_error: bool,
     config: VmConfig,
     firmware_vars: Option<Arc<[u8]>>,
     uefi: bool,
@@ -705,6 +737,8 @@ impl App {
     fn settings(&mut self, ui: &mut Ui, parent: &eframe::Frame) {
         if self.power != Power::Off {
             ui.weak("Power off the machine to change its hardware or media.");
+        } else if self.persist {
+            ui.weak("Machine settings are saved and restored on the next launch.");
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_enabled_ui(self.power == Power::Off, |ui| {
@@ -1002,6 +1036,37 @@ impl App {
             self.confirm_close = false;
         }
     }
+
+    /// Write the machine settings only when they differ from the last saved
+    /// state. Scripted `--gui` runs opt out so they cannot clobber the user's
+    /// last interactive configuration.
+    fn persist_if_changed(&mut self) {
+        if !self.persist {
+            return;
+        }
+        let text = settings::encode(&self.config, self.uefi, self.vhd_gib);
+        if self.saved_settings.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        let Some(path) = &self.settings_path else {
+            self.persist = false;
+            return;
+        };
+        match settings::save(path, &text) {
+            Ok(()) => {
+                self.saved_settings = Some(text);
+                self.settings_error = false;
+            }
+            Err(error) if !self.settings_error => {
+                self.settings_error = true;
+                self.error(format!(
+                    "Could not save settings to {}: {error}",
+                    path.display()
+                ));
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// One VMware-style indicator: grey when the device is not attached, dim when
@@ -1101,6 +1166,7 @@ impl eframe::App for App {
         if self.session.is_some() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
+        self.persist_if_changed();
     }
 }
 

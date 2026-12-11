@@ -73,6 +73,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut config = VmConfig::default();
     #[cfg(windows)]
     let mut gui = false;
+    #[cfg(windows)]
+    let mut no_restore = false;
     let mut demo = false;
     let mut serial_stdin = false;
     let mut positional = false;
@@ -90,6 +92,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 #[cfg(windows)]
                 Some("--gui") => {
                     gui = true;
+                    continue;
+                }
+                #[cfg(windows)]
+                Some("--no-restore") => {
+                    no_restore = true;
                     continue;
                 }
                 Some("--demo") => {
@@ -242,7 +249,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 io::Error::other("use the GUI Serial tab instead of --serial-stdin").into(),
             );
         }
-        return gui::run(config, demo);
+        let restore = !demo && !no_restore && config == VmConfig::default();
+        return gui::run(config, demo, restore);
     }
 
     let (mut machine, mut budget) = config.machine(io::stdout(), false, None)?;
@@ -336,6 +344,7 @@ fn print_help() {
                       an explicit libslirp DLL path overrides the bundled build).\n\
          --net-dll DLL  Use a specific libslirp 4.9+ DLL for user-mode NAT.\n\
          --no-net     Leave the virtio Ethernet device detached (default: attached).\n\
+         --no-restore Start with default settings instead of the last saved GUI machine.\n\
          --gpu        Attach a 2D virtio GPU for guest firmware and OS drivers.\n\
          --ramfb      Use the UEFI RAM framebuffer for guests that need a linear framebuffer.\n\
          --serial-stdin  Send standard input bytes to the guest UART.\n\
